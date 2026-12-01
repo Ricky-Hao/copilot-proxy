@@ -1,0 +1,6 @@
+{
+  "bun_test": [
+    "tests/get-models.test.ts",
+    "tests/model-refresh.test.ts"
+  ]
+}

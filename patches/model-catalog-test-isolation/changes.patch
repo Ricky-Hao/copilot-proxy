@@ -1,0 +1,20 @@
+diff --git a/tests/get-models.test.ts b/tests/get-models.test.ts
+index dae581b0444609a72a0ef52cdcc2a67c8f750b24..af0ce72b2b7af8a2feb9a65c20e215d8ad705fcf 100644
+--- a/tests/get-models.test.ts
++++ b/tests/get-models.test.ts
+@@ -12,6 +12,7 @@ import { makeModel } from './model-fixtures'
+ const originalFetch = globalThis.fetch
+ const originalLimiter = state.concurrencyLimiter
+ const originalModels = state.defaultAccount.models
++const originalModelCatalogLifecycle = state.defaultAccount.modelCatalogLifecycle
+ 
+ describe('Copilot model inventory', () => {
+   beforeEach(() => {
+@@ -29,6 +30,7 @@ describe('Copilot model inventory', () => {
+   afterEach(() => {
+     state.concurrencyLimiter = originalLimiter
+     state.defaultAccount.models = originalModels
++    state.defaultAccount.modelCatalogLifecycle = originalModelCatalogLifecycle
+     globalThis.fetch = originalFetch
+   })
+ 

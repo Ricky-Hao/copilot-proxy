@@ -7,6 +7,7 @@
   "revision": 1,
   "patches": [
     "disable-upstream-workflows",
+    "model-catalog-test-isolation",
     "response-interrupt"
   ]
 }
