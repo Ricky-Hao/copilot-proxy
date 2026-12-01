@@ -1,0 +1,12 @@
+{
+  "name": "copilot-proxy",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "."
+  },
+  "workspaceFolder": "/workspaces/copilot-proxy",
+  "containerUser": "vscode",
+  "remoteUser": "vscode",
+  "updateRemoteUserUID": false,
+  "postCreateCommand": "bun install --frozen-lockfile"
+}
