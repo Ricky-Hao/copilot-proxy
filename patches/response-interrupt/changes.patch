@@ -1,5 +1,5 @@
 diff --git a/src/routes/responses/websocket.ts b/src/routes/responses/websocket.ts
-index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540aeb180d5bb 100644
+index 4307bf2ba82684387bc586d566a7731a1d933b29..d91d33a5b230210e49b4796d62acef76f28921da 100644
 --- a/src/routes/responses/websocket.ts
 +++ b/src/routes/responses/websocket.ts
 @@ -40,6 +40,9 @@ const RESPONSES_WEBSOCKET_GLOBAL_BUFFER_BYTES_LIMIT = 64 * 1024 * 1024
@@ -157,30 +157,31 @@ index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540ae
            param: 'type',
            type: 'invalid_request_error',
          },
-@@ -733,6 +773,71 @@ export class ResponsesWebSocketSession {
+@@ -733,6 +773,72 @@ export class ResponsesWebSocketSession {
      return event as ResponsesWebSocketCreateEvent
    }
  
 +  private handleInterrupt(event: Record<string, unknown>): void {
 +    const responseId = interruptId(event.response_id)
 +    const correlation = {
-+      response_id: responseId,
 +      event_id: interruptId(event.event_id),
 +      stream_id: interruptId(event.stream_id),
 +    }
-+    const reject = (code: string, message: string, param: string) => {
++    const reject = (message: string, param: string) => {
++      // new-api uses this code when Codex omits event_id. A response_id would name the generation instead.
 +      this.peer.send(JSON.stringify({
-+        type: 'response.interrupt.failed',
++        type: 'error',
++        status: 400,
 +        ...correlation,
-+        error: { type: 'invalid_request_error', code, message, param },
++        error: { type: 'invalid_request_error', code: 'response_not_active', message, param },
 +      }))
 +    }
 +    if (!responseId) {
-+      reject('invalid_websocket_parameter', 'response_id must be a non-empty string of at most 256 characters.', 'response_id')
++      reject('response_id must be a non-empty string of at most 256 characters.', 'response_id')
 +      return
 +    }
 +    if (event.mode !== 'discard_partial_items') {
-+      reject('unsupported_value', 'mode must be discard_partial_items.', 'mode')
++      reject('mode must be discard_partial_items.', 'mode')
 +      return
 +    }
 +
@@ -191,7 +192,7 @@ index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540ae
 +      if (responseId === this.lastPublicResponseId)
 +        this.peer.send(JSON.stringify(accepted))
 +      else
-+        reject('response_not_active', 'response_id is not active on this WebSocket.', 'response_id')
++        reject('response_id is not active on this WebSocket.', 'response_id')
 +      return
 +    }
 +
@@ -229,7 +230,7 @@ index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540ae
    private prepareUpstreamEvent(
      event: ResponsesWebSocketCreateEvent,
      effectiveModel: string,
-@@ -794,6 +899,8 @@ export class ResponsesWebSocketSession {
+@@ -794,6 +900,8 @@ export class ResponsesWebSocketSession {
  
    private installUpstreamListeners(socket: WebSocket): void {
      socket.on('message', (data, isBinary) => {
@@ -238,7 +239,7 @@ index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540ae
        if (isBinary) {
          this.sendLocalError(502, 'invalid_upstream_websocket_frame', 'Copilot Responses WebSocket returned a binary frame.')
          this.closeBoth(1011, 'Invalid upstream WebSocket frame')
-@@ -803,6 +910,8 @@ export class ResponsesWebSocketSession {
+@@ -803,6 +911,8 @@ export class ResponsesWebSocketSession {
        this.handleUpstreamMessage(text)
      })
      socket.on('error', (error) => {
@@ -247,7 +248,7 @@ index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540ae
        consola.warn('Copilot Responses WebSocket transport error:', {
          connectionId: this.peer.id,
          message: error.message,
-@@ -813,6 +922,8 @@ export class ResponsesWebSocketSession {
+@@ -813,6 +923,8 @@ export class ResponsesWebSocketSession {
          this.pausedUpstream = undefined
        if (this.closingUpstream === socket)
          this.closingUpstream = undefined
@@ -256,7 +257,7 @@ index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540ae
        this.upstream = undefined
        this.connectPromise = undefined
        if (this.closed)
-@@ -839,7 +950,8 @@ export class ResponsesWebSocketSession {
+@@ -839,7 +951,8 @@ export class ResponsesWebSocketSession {
      if (this.closed)
        return
  
@@ -266,7 +267,7 @@ index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540ae
        this.sendLocalError(502, 'upstream_websocket_frame_too_large', 'Copilot Responses WebSocket returned an oversized frame.')
        this.closeBoth(1011, 'Upstream WebSocket frame too large')
        return
-@@ -905,16 +1017,16 @@ export class ResponsesWebSocketSession {
+@@ -905,16 +1018,16 @@ export class ResponsesWebSocketSession {
          event.sequence_number,
        )
      }
@@ -285,7 +286,7 @@ index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540ae
  
      if (eventType && TERMINAL_RESPONSE_EVENTS.has(eventType)) {
        this.lastUpstreamEventWasTerminal = true
-@@ -930,34 +1042,14 @@ export class ResponsesWebSocketSession {
+@@ -930,34 +1043,14 @@ export class ResponsesWebSocketSession {
            && activeTurn.publicResponseId !== upstreamResponseId,
          model: this.activeTurn?.model,
        })
@@ -325,7 +326,7 @@ index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540ae
        const pausedSocket = this.upstream
        if (!this.deps.canPauseUpstream) {
          this.sendLocalError(503, 'downstream_websocket_backpressure', 'Downstream Responses WebSocket is not draining quickly enough.')
-@@ -975,7 +1067,7 @@ export class ResponsesWebSocketSession {
+@@ -975,7 +1068,7 @@ export class ResponsesWebSocketSession {
              this.pausedUpstream = undefined
          }
        }).catch(() => {
@@ -334,7 +335,7 @@ index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540ae
            this.closeBoth(1013, 'Downstream WebSocket backpressure')
        })
      }
-@@ -983,6 +1075,29 @@ export class ResponsesWebSocketSession {
+@@ -983,6 +1076,29 @@ export class ResponsesWebSocketSession {
      this.armTurnInactivityTimeout()
    }
  
@@ -364,7 +365,7 @@ index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540ae
    private async settleActiveTurn(outcome: TurnOutcome): Promise<void> {
      const turn = this.activeTurn
      if (!turn)
-@@ -1003,7 +1118,7 @@ export class ResponsesWebSocketSession {
+@@ -1003,7 +1119,7 @@ export class ResponsesWebSocketSession {
      this.clearTurnInactivityTimer()
      this.pendingTurnAbortController?.abort(`Responses WebSocket session ${outcome}`)
      this.pendingTurnAbortController = undefined
@@ -373,7 +374,7 @@ index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540ae
      this.releaseSetupReservation?.()
      if (this.activeTurn)
        void this.settleActiveTurn(outcome)
-@@ -1072,16 +1187,12 @@ export class ResponsesWebSocketSession {
+@@ -1072,16 +1188,12 @@ export class ResponsesWebSocketSession {
    ): void {
      if (this.closed)
        return
@@ -391,7 +392,7 @@ index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540ae
        status,
        error_type: type,
      }))
-@@ -1230,6 +1341,68 @@ function isRecord(value: unknown): value is Record<string, unknown> {
+@@ -1230,6 +1342,68 @@ function isRecord(value: unknown): value is Record<string, unknown> {
    return typeof value === 'object' && value !== null && !Array.isArray(value)
  }
  
@@ -461,10 +462,10 @@ index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540ae
    const error = new Error(message)
    error.name = 'AbortError'
 diff --git a/tests/responses-websocket.test.ts b/tests/responses-websocket.test.ts
-index 30a343300f7d57ca2176651baaf97dd9526e9760..b0060c7fe2bf6f6243fb451029ca16a5bd985497 100644
+index 30a343300f7d57ca2176651baaf97dd9526e9760..31b5a9c836dd2ce232024f0d859aedf855e4992b 100644
 --- a/tests/responses-websocket.test.ts
 +++ b/tests/responses-websocket.test.ts
-@@ -1384,6 +1384,189 @@ describe('ResponsesWebSocketSession', () => {
+@@ -1384,6 +1384,190 @@ describe('ResponsesWebSocketSession', () => {
    })
  })
  
@@ -581,21 +582,22 @@ index 30a343300f7d57ca2176651baaf97dd9526e9760..b0060c7fe2bf6f6243fb451029ca16a5
 +    await waitFor(() => harness.upstream.sent.length === 1)
 +    harness.upstream.emitEvent({ type: 'response.created', response: { id: 'resp_first' } })
 +
-+    harness.session.receive(textMessage({ ...interrupt, response_id: 'wrong', event_id: 'evt_wrong' }))
-+    expect(parseFrame(harness.peer.sent.at(-1)!)).toMatchObject({
-+      type: 'response.interrupt.failed',
-+      response_id: 'wrong',
++    harness.session.receive(textMessage({ ...interrupt, response_id: 'wrong', event_id: 'evt_wrong', stream_id: 'wrong-stream' }))
++    expect(parseFrame(harness.peer.sent.at(-1)!)).toEqual({
++      type: 'error',
++      status: 400,
 +      event_id: 'evt_wrong',
-+      error: { code: 'response_not_active' },
++      stream_id: 'wrong-stream',
++      error: { type: 'invalid_request_error', code: 'response_not_active', param: 'response_id', message: expect.any(String) },
 +    })
 +    harness.session.receive(textMessage({ ...interrupt, mode: 'unknown' }))
-+    expect(parseFrame(harness.peer.sent.at(-1)!)).toMatchObject({
-+      type: 'response.interrupt.failed',
-+      response_id: 'resp_first',
-+      error: { param: 'mode' },
++    expect(parseFrame(harness.peer.sent.at(-1)!)).toEqual({
++      type: 'error',
++      status: 400,
++      error: { type: 'invalid_request_error', code: 'response_not_active', param: 'mode', message: expect.any(String) },
 +    })
 +    harness.session.receive(textMessage({ ...interrupt, response_id: 1 }))
-+    expect(parseFrame(harness.peer.sent.at(-1)!)).toMatchObject({ type: 'response.interrupt.failed', error: { param: 'response_id' } })
++    expect(parseFrame(harness.peer.sent.at(-1)!)).toMatchObject({ type: 'error', error: { code: 'response_not_active', param: 'response_id' } })
 +    expect(harness.initialTurnRelease).not.toHaveBeenCalled()
 +    harness.upstream.emitEvent({ type: 'response.completed', response: { id: 'resp_first' } })
 +    harness.session.receive(create)
