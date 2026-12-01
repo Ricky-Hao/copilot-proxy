@@ -1,0 +1,80 @@
+diff --git a/.github/workflows/ci.yml b/.github/upstream-workflows/ci.yml
+similarity index 100%
+rename from .github/workflows/ci.yml
+rename to .github/upstream-workflows/ci.yml
+diff --git a/.github/workflows/release.yml b/.github/upstream-workflows/release.yml
+similarity index 100%
+rename from .github/workflows/release.yml
+rename to .github/upstream-workflows/release.yml
+diff --git a/tests/ci-workflow.test.ts b/tests/ci-workflow.test.ts
+index c8e23b5e6084c2c1a3e9961b6e2039690481760c..5ddbd7c92ef03eec4ab629d426972c1864f2d41c 100644
+--- a/tests/ci-workflow.test.ts
++++ b/tests/ci-workflow.test.ts
+@@ -35,7 +35,7 @@ interface Workflow {
+ describe('CI workflow platform coverage', () => {
+   test('runs local and real-UNC launcher coverage on the Windows Bun runner', async () => {
+     const [source, uncGateSource] = await Promise.all([
+-      readFile(new URL('.github/workflows/ci.yml', ROOT), 'utf8'),
++      readFile(new URL('.github/upstream-workflows/ci.yml', ROOT), 'utf8'),
+       readFile(new URL('scripts/run-windows-unc-launcher-test.ps1', ROOT), 'utf8'),
+     ])
+     const workflow = Bun.YAML.parse(source) as Workflow
+@@ -73,7 +73,7 @@ describe('CI workflow platform coverage', () => {
+ 
+   test('fails the Pages job when the public dashboard is stale or missing safety capabilities', async () => {
+     const [source, html] = await Promise.all([
+-      readFile(new URL('.github/workflows/ci.yml', ROOT), 'utf8'),
++      readFile(new URL('.github/upstream-workflows/ci.yml', ROOT), 'utf8'),
+       readFile(new URL('pages/index.html', ROOT), 'utf8'),
+     ])
+     const workflow = Bun.YAML.parse(source) as Workflow
+diff --git a/tests/release-workflow.test.ts b/tests/release-workflow.test.ts
+index 5b149d9ad7de82fee2fef77c544376803ea1e74b..0a64650ec2d5ec84720a71feaa0083361994173c 100644
+--- a/tests/release-workflow.test.ts
++++ b/tests/release-workflow.test.ts
+@@ -70,8 +70,8 @@ function collectTransitiveNeeds(
+ 
+ test('gates every release publisher on the complete Windows launcher regression suite', async () => {
+   const [source, ciSource] = await Promise.all([
+-    readFile(new URL('.github/workflows/release.yml', ROOT), 'utf8'),
+-    readFile(new URL('.github/workflows/ci.yml', ROOT), 'utf8'),
++    readFile(new URL('.github/upstream-workflows/release.yml', ROOT), 'utf8'),
++    readFile(new URL('.github/upstream-workflows/ci.yml', ROOT), 'utf8'),
+   ])
+   const workflow = Bun.YAML.parse(source) as Workflow
+   const ciWorkflow = Bun.YAML.parse(ciSource) as Workflow
+diff --git a/tests/supply-chain-security.test.ts b/tests/supply-chain-security.test.ts
+index d9c3bc9c9f4057df02c7630f7e920b4c1e026228..d2866efadff2623bc2fa406477a65e1d74a5dfd3 100644
+--- a/tests/supply-chain-security.test.ts
++++ b/tests/supply-chain-security.test.ts
+@@ -6,7 +6,7 @@ const ROOT = new URL('../', import.meta.url)
+ 
+ describe('build and release supply-chain controls', () => {
+   test('pins workflow actions and toolchain versions', async () => {
+-    const workflowDirectory = new URL('.github/workflows/', ROOT)
++    const workflowDirectory = new URL('.github/upstream-workflows/', ROOT)
+     const workflowFiles = (await readdir(workflowDirectory)).filter(file => file.endsWith('.yml'))
+     const workflows = await Promise.all(
+       workflowFiles.map(file => readFile(new URL(file, workflowDirectory), 'utf8')),
+@@ -24,7 +24,7 @@ describe('build and release supply-chain controls', () => {
+   })
+ 
+   test('keeps npm publishing and GitHub release permissions in separate jobs', async () => {
+-    const release = await readFile(new URL('.github/workflows/release.yml', ROOT), 'utf8')
++    const release = await readFile(new URL('.github/upstream-workflows/release.yml', ROOT), 'utf8')
+     const packageJson = JSON.parse(await readFile(new URL('package.json', ROOT), 'utf8')) as {
+       devDependencies?: Record<string, string>
+     }
+@@ -38,9 +38,9 @@ describe('build and release supply-chain controls', () => {
+   })
+ 
+   test('publishes Pages and Docker artifacts only after validation', async () => {
+-    const ci = await readFile(new URL('.github/workflows/ci.yml', ROOT), 'utf8')
+-    const release = await readFile(new URL('.github/workflows/release.yml', ROOT), 'utf8')
+-    const workflowDirectory = new URL('.github/workflows/', ROOT)
++    const ci = await readFile(new URL('.github/upstream-workflows/ci.yml', ROOT), 'utf8')
++    const release = await readFile(new URL('.github/upstream-workflows/release.yml', ROOT), 'utf8')
++    const workflowDirectory = new URL('.github/upstream-workflows/', ROOT)
+     const workflowFiles = await readdir(workflowDirectory)
+ 
+     expect(ci).toContain('deploy-pages:')

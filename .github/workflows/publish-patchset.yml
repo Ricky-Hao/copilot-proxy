@@ -1,0 +1,66 @@
+name: Publish patchset to GHCR
+
+on:
+  push:
+    tags: ['patchset-v*']
+
+permissions: {}
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validate:
+    if: github.repository == 'Ricky-Hao/copilot-proxy' && github.event.created && !github.event.deleted && !github.event.forced
+    permissions:
+      contents: read
+    uses: ./.github/workflows/validate-patchset.yml
+    with:
+      release_tag: ${{ github.ref_name }}
+
+  publish:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: patchset-release
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.validate.outputs.artifact }}
+          path: release-image
+
+      - name: Load the validated image
+        env:
+          IMAGE_ID: ${{ needs.validate.outputs.image_id }}
+        run: |
+          test "$GITHUB_REF_NAME" = "$(jq -er .release release-image/patchset.json)"
+          docker image load --input release-image/validated-image.tar.gz
+          test "$IMAGE_ID" = "$(docker image inspect --format '{{.Id}}' copilot-proxy-patchset:validated)"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish and record the registry digest
+        run: |
+          repository=ghcr.io/ricky-hao/copilot-proxy
+          image="$repository:$GITHUB_REF_NAME"
+          docker image tag copilot-proxy-patchset:validated "$image"
+          docker image push "$image" | tee release-image/push.log
+          digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}) size: .*/\1/p' release-image/push.log)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          {
+            printf 'Published `%s` as `%s@%s`\n\n' "$image" "$repository" "$digest"
+            printf '```json\n'
+            jq --arg digest "$digest" 'del(.path, .bun_test) + {digest: $digest}' release-image/patchset.json
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
