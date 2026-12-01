@@ -1,48 +1,31 @@
-English | [简体中文](README.zh-CN.md)
+# copilot-proxy patchset
 
-# Copilot API Proxy
+`patches` 维护 Ricky-Hao/copilot-proxy 的补丁。`main` 跟踪 Jer-y/copilot-proxy。当前上游基线为 `v0.11.1`，解引用提交为 `ade882100ffc0be41084399cc8ff5f6b36a6dba6`。补丁按清单顺序重放，每组包含 `changes.patch`、`README.md` 和 `tests.json`。 [补丁清单](patchset.json) · [Codex WebSocket 中断](patches/response-interrupt/README.md)
 
-A local reverse proxy that exposes one or more owner-configured GitHub Copilot identities through standard OpenAI- and Anthropic-compatible API endpoints.
+## 生成应用
 
-> [!WARNING]
-> Unofficial and reverse-engineered; Copilot changes may break it, and excessive automation may trigger abuse controls. Review the [GitHub Acceptable Use Policies](https://docs.github.com/site-policy/acceptable-use-policies/github-acceptable-use-policies#4-spam-and-inauthentic-activity-on-github) and [Copilot Terms](https://docs.github.com/site-policy/github-terms/github-terms-for-additional-products-and-features#github-copilot).
->
-> Use loopback for one trusted user. There is no downstream user authentication; remote access requires an [authenticated private gateway](docs/deployment.md#authenticated-private-gateway).
+Devcontainer 使用 Node 24.15.0 和 Bun 1.3.6。`postCreate` 读取当前提交、生成应用并按应用内的 `bun.lock` 安装依赖。也可在维护 checkout 中手动运行。
 
-## Quick start
-
-Requires a Copilot subscription and Node.js >= 22.19.0. For `setup codex`, install Codex >= 0.134.0 on `PATH`.
-
-```sh
-npm install --global @jer-y/copilot-proxy@latest
-copilot-proxy setup claude
+```bash
+mkdir -p .work
+python3 tools/patchset.py generate > .work/patchset.json
+app=$(jq -er .path .work/patchset.json)
+mapfile -t tests < <(jq -r '.bun_test[]' .work/patchset.json)
+cd "$app"
+SKIP_INSTALL_SIMPLE_GIT_HOOKS=1 bun install --frozen-lockfile
+bun test "${tests[@]}"
 ```
 
-Replace `claude` with `codex` or `openai-sdk` as needed. Setup may update copilot-proxy's own authentication data; it prints configuration without writing client configuration files or launching the client.
+生成器默认从公开上游获取固定 tag。已有完整历史的本地仓库可用 `generate --upstream-repo /path/to/repo`，仍会核对 tag 解引用后的 SHA。默认路径为 `.work/applications/<maintenance SHA>`。每个 checkout 持有完整上游历史、`application/v0.11.1` 分支及 `snapshots/v0.11.1/<maintenance SHA>` 引用。生成提交以固定上游提交为父提交，并记录维护 SHA。同一维护 SHA 可在新目录中重放出相同的应用 commit 和 tree。
 
-1. Start the proxy in another terminal using the exact command printed by setup.
-2. Apply the printed client configuration yourself, then run the client.
-3. Check the running service with `copilot-proxy doctor`.
+补丁组依据已提交的 `HEAD` 读取。修改补丁时先在隔离应用 checkout 中测试，导出相对上游的 Git diff 并更新对应测试合同，再提交维护改动和重新生成。可用 `--output .work/<name>` 创建另一份干净 checkout。应用分支将上游工作流移到 `.github/upstream-workflows` 供原测试读取，生成器要求应用树没有 `.github/workflows`。应用分支保留原 MIT 许可证。 [工作流隔离](patches/disable-upstream-workflows/README.md)
 
-This document describes its revision; use bundled documentation for a published package and keep CLI commands on the same version. For npx, source installation, or troubleshooting, see [Getting started](docs/getting-started.md). Existing users should read the [upgrade checklist](docs/operations.md#upgrade-changes-after-v0100).
+维护目录和验证接线参考 LibreChat 的补丁组及 sing-box 的版本快照。 [LibreChat patches](https://github.com/Ricky-Hao/LibreChat/tree/061e22fef89260befa39f0e813f0b7e9f65ee846) · [sing-box main](https://github.com/Ricky-Hao/sing-box/tree/a60c338450897d1913ad1e90fcf0617e3e93776f)
 
-## Capabilities
+## 验证和发布
 
-- OpenAI-compatible Chat Completions, Responses HTTP/SSE, Models, and Embeddings.
-- Anthropic-compatible Messages and token counting.
-- Native Responses WebSocket when advertised by the selected model.
-- Deterministic multi-account routing, client setup, diagnostics, and native services.
+发往 `patches` 的 PR 和该分支的 push 运行只读验证。验证从生成的应用目录安装锁定依赖并执行补丁测试、lint、类型检查、Knip、覆盖率测试、构建和 Node HTTP smoke。镜像构建使用应用提交的 Git archive 与上游 Dockerfile。 [验证工作流](.github/workflows/validate-patchset.yml)
 
-Only native protocols are supported: no cross-protocol translation (e.g. converting between Messages and Responses), account load balancing, or automatic failover. Availability depends on the account, model, endpoint, and transport; see [Protocol compatibility](docs/protocol-compatibility.md).
+发布由负责人创建并推送指向 `patches` 已审阅历史的 `patchset-v*` 标签来触发。先完成 [真实客户端和 Copilot 验收](patches/response-interrupt/README.md#protocol-references)，并在 fork 中配置 `patchset-release` 的发布审核及标签保护。标签必须与清单的版本匹配。初始目标为 `ghcr.io/ricky-hao/copilot-proxy:patchset-v0.11.1`，后续同版修订增加清单 `revision`，从 `patchset-v0.11.1-r2` 开始。部署时可用工作流记录的 `@sha256:…` 地址锁定镜像。
 
-## Documentation
-
-Use the [task index](docs/README.md) for accounts, deployment, upgrades, API details, and the Dashboard. Read [Product support](docs/product-support.md) for supported topologies and [Security](SECURITY.md) before exposing a listener or sharing diagnostics.
-
-## Development
-
-Source development requires Git and Bun >= 1.3.6. Follow [source installation](docs/getting-started.md#source-checkout), then `bun run dev`. Build and test commands are maintained in [Local validation](docs/copilot-capability-validation.md#local-validation).
-
-## Acknowledgments
-
-Originally based on [ericc-ch/copilot-api](https://github.com/ericc-ch/copilot-api); the codebase has since been comprehensively rebuilt.
+发布作业加载同一次验证构建的镜像并核对 image ID。工作流摘要关联维护 SHA、上游 tag 和 SHA、应用 commit 和 tree、镜像 digest。应用分支及 `main` 无需参与发布触发。 [发布工作流](.github/workflows/publish-patchset.yml)

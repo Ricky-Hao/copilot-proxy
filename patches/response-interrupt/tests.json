@@ -1,0 +1,6 @@
+{
+  "bun_test": [
+    "tests/responses-websocket.test.ts",
+    "tests/request-signal-regression.test.ts"
+  ]
+}

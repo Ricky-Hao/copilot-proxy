@@ -8,5 +8,5 @@
   "containerUser": "vscode",
   "remoteUser": "vscode",
   "updateRemoteUserUID": false,
-  "postCreateCommand": "bun install --frozen-lockfile"
+  "postCreateCommand": "bash .devcontainer/post-create.sh"
 }

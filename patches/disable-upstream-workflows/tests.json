@@ -1,0 +1,7 @@
+{
+  "bun_test": [
+    "tests/ci-workflow.test.ts",
+    "tests/release-workflow.test.ts",
+    "tests/supply-chain-security.test.ts"
+  ]
+}

@@ -1,0 +1,656 @@
+diff --git a/src/routes/responses/websocket.ts b/src/routes/responses/websocket.ts
+index 4307bf2ba82684387bc586d566a7731a1d933b29..bd9d4ed868fc24570ef1050a4ac540aeb180d5bb 100644
+--- a/src/routes/responses/websocket.ts
++++ b/src/routes/responses/websocket.ts
+@@ -40,6 +40,9 @@ const RESPONSES_WEBSOCKET_GLOBAL_BUFFER_BYTES_LIMIT = 64 * 1024 * 1024
+ const RESPONSES_WEBSOCKET_MAX_DURATION_MS = 60 * 60 * 1000
+ const RESPONSES_WEBSOCKET_HIGH_WATERMARK_BYTES = 1024 * 1024
+ const RESPONSES_WEBSOCKET_LOW_WATERMARK_BYTES = 256 * 1024
++const INTERRUPTED_OUTPUT_BYTES_LIMIT = 1024 * 1024
++const INTERRUPTED_USAGE_BYTES_LIMIT = 16 * 1024
++const INTERRUPT_ID_LENGTH_LIMIT = 256
+ const RESPONSES_WEBSOCKET_CLOSE_REASON = 'Copilot proxy shutting down'
+ const TERMINAL_RESPONSE_EVENTS = new Set([
+   'error',
+@@ -70,13 +73,16 @@ interface ResponsesWebSocketContext extends Record<string, unknown> {
+ interface ActiveTurn {
+   abortController: AbortController
+   clientPreviousResponseId?: string
++  completedOutput: Map<number, Record<string, unknown>>
++  completedOutputBytes: number
++  createdAt?: number
+   firstEventSeen: boolean
+   itemIdNormalizer: ReturnType<typeof createCopilotResponsesItemIdNormalizer>
+   lastSequenceNumber?: number
+   model: string
+   publicResponseId?: string
+-  sent: boolean
+   settle: (outcome: TurnOutcome) => Promise<void> | void
++  usage?: Record<string, unknown>
+ }
+ 
+ export interface ResponsesWebSocketSessionDeps {
+@@ -278,6 +284,8 @@ export class ResponsesWebSocketSession {
+   private readonly deps: Required<ResponsesWebSocketSessionDeps>
+   private draining = false
+   private durationTimer?: ReturnType<typeof setTimeout>
++  private finishingTurn = false
++  private interruptedUpstream = false
+   private lastModel?: string
+   private lastPublicResponseId?: string
+   private lastTerminalUpstreamResponseId?: string
+@@ -298,7 +306,6 @@ export class ResponsesWebSocketSession {
+   private readonly transportClosedPromise: Promise<void>
+   private turnInactivityTimer?: ReturnType<typeof setTimeout>
+   private upstream?: WebSocket
+-  private waitingForDownstreamDrain = false
+ 
+   constructor(peer: Peer, deps: ResponsesWebSocketSessionDeps = {}) {
+     this.peer = peer
+@@ -359,6 +366,16 @@ export class ResponsesWebSocketSession {
+       return
+     }
+ 
++    const interrupt = parseInterruptEvent(message.rawData)
++    if (interrupt) {
++      if (this.peer.bufferedAmount > RESPONSES_WEBSOCKET_HIGH_WATERMARK_BYTES) {
++        this.closeBoth(1013, 'Downstream WebSocket backpressure')
++        return
++      }
++      this.handleInterrupt(interrupt)
++      return
++    }
++
+     if (
+       this.queue.length >= this.deps.maxQueuedTurns
+       || this.queuedBytes + size > this.deps.maxQueuedBytes
+@@ -432,7 +449,7 @@ export class ResponsesWebSocketSession {
+   }
+ 
+   private processQueue(): void {
+-    if (this.closed || this.activeTurn || this.processingSetup || this.waitingForDownstreamDrain)
++    if (this.closed || this.activeTurn || this.processingSetup || this.finishingTurn)
+       return
+     const raw = this.queue.shift()
+     if (raw === undefined) {
+@@ -479,6 +496,28 @@ export class ResponsesWebSocketSession {
+ 
+   private async startTurn(raw: string): Promise<void> {
+     const event = this.parseCreateEvent(raw)
++    const clientPreviousResponseId = typeof event.previous_response_id === 'string'
++      ? event.previous_response_id
++      : undefined
++    if (
++      this.interruptedUpstream
++      && event.previous_response_id != null
++      && (clientPreviousResponseId !== this.lastPublicResponseId || !this.lastTerminalUpstreamResponseId)
++    ) {
++      // Codex reads this nested code and retries with its full input on a new connection.
++      this.peer.send(JSON.stringify({
++        type: 'error',
++        status: 400,
++        stream_id: interruptId(event.stream_id),
++        error: {
++          type: 'invalid_request_error',
++          code: 'previous_response_not_found',
++          message: 'Previous response is unavailable after interruption. Retry with the full context and omit previous_response_id.',
++          param: 'previous_response_id',
++        },
++      }))
++      return
++    }
+     const requestedModel = event.model ?? this.lastModel
+     if (!requestedModel) {
+       throw new JSONResponseError('model is required for the first Responses WebSocket request.', 400, {
+@@ -517,9 +556,6 @@ export class ResponsesWebSocketSession {
+       })
+     }
+ 
+-    const clientPreviousResponseId = typeof event.previous_response_id === 'string'
+-      ? event.previous_response_id
+-      : undefined
+     const upstreamEvent = this.prepareUpstreamEvent(event, effectiveModel)
+     if (responsesHasExternalImageUrls(upstreamEvent)) {
+       throw new JSONResponseError(OPENAI_EXTERNAL_IMAGE_URLS_UNSUPPORTED_MESSAGE, 400, {
+@@ -581,10 +617,11 @@ export class ResponsesWebSocketSession {
+     const turn: ActiveTurn = {
+       abortController,
+       clientPreviousResponseId,
++      completedOutput: new Map(),
++      completedOutputBytes: 0,
+       firstEventSeen: false,
+       itemIdNormalizer: createCopilotResponsesItemIdNormalizer(),
+       model: effectiveModel,
+-      sent: false,
+       settle,
+     }
+     this.activeTurn = turn
+@@ -592,7 +629,8 @@ export class ResponsesWebSocketSession {
+ 
+     try {
+       await sendWebSocketText(this.upstream!, JSON.stringify(upstreamEvent))
+-      turn.sent = true
++      if (this.activeTurn !== turn)
++        return
+       this.lastModel = effectiveModel
+       this.armTurnInactivityTimeout()
+       const previousResponseId = typeof upstreamEvent.previous_response_id === 'string'
+@@ -613,6 +651,8 @@ export class ResponsesWebSocketSession {
+       })
+     }
+     catch (error) {
++      if (this.activeTurn !== turn)
++        return
+       await this.settleActiveTurn('failure')
+       throw error
+     }
+@@ -645,10 +685,10 @@ export class ResponsesWebSocketSession {
+ 
+     const event = parsed as Record<string, unknown>
+     if (event.type !== 'response.create') {
+-      throw new JSONResponseError('Unsupported WebSocket event type. Expected response.create.', 400, {
++      throw new JSONResponseError('Unsupported WebSocket event type. Expected response.create or response.interrupt.', 400, {
+         error: {
+           code: 'unsupported_websocket_event',
+-          message: 'Unsupported WebSocket event type. Expected response.create.',
++          message: 'Unsupported WebSocket event type. Expected response.create or response.interrupt.',
+           param: 'type',
+           type: 'invalid_request_error',
+         },
+@@ -733,6 +773,71 @@ export class ResponsesWebSocketSession {
+     return event as ResponsesWebSocketCreateEvent
+   }
+ 
++  private handleInterrupt(event: Record<string, unknown>): void {
++    const responseId = interruptId(event.response_id)
++    const correlation = {
++      response_id: responseId,
++      event_id: interruptId(event.event_id),
++      stream_id: interruptId(event.stream_id),
++    }
++    const reject = (code: string, message: string, param: string) => {
++      this.peer.send(JSON.stringify({
++        type: 'response.interrupt.failed',
++        ...correlation,
++        error: { type: 'invalid_request_error', code, message, param },
++      }))
++    }
++    if (!responseId) {
++      reject('invalid_websocket_parameter', 'response_id must be a non-empty string of at most 256 characters.', 'response_id')
++      return
++    }
++    if (event.mode !== 'discard_partial_items') {
++      reject('unsupported_value', 'mode must be discard_partial_items.', 'mode')
++      return
++    }
++
++    const turn = this.activeTurn
++    const accepted = { ...correlation, type: 'response.interrupt.accepted', response_id: responseId }
++    if (turn?.publicResponseId !== responseId) {
++      // A terminal can race the control. Acknowledge the last response without ending another turn.
++      if (responseId === this.lastPublicResponseId)
++        this.peer.send(JSON.stringify(accepted))
++      else
++        reject('response_not_active', 'response_id is not active on this WebSocket.', 'response_id')
++      return
++    }
++
++    // Copilot cancellation closes the upstream transport. Fence its listeners before doing so.
++    const socket = this.upstream!
++    this.upstream = undefined
++    this.connectPromise = undefined
++    this.pausedUpstream = undefined
++    this.interruptedUpstream = true
++    this.lastPublicResponseId = responseId
++    this.lastTerminalUpstreamResponseId = undefined
++    socket.terminate()
++
++    const sequenceNumber = nextSequenceNumber(turn.lastSequenceNumber)
++    this.peer.send(JSON.stringify({ ...accepted, sequence_number: sequenceNumber }))
++    this.peer.send(JSON.stringify({
++      type: 'response.incomplete',
++      sequence_number: nextSequenceNumber(sequenceNumber),
++      response: {
++        id: responseId,
++        object: 'response',
++        created_at: turn.createdAt,
++        model: turn.model,
++        status: 'incomplete',
++        incomplete_details: { reason: 'interrupted' },
++        previous_response_id: turn.clientPreviousResponseId ?? null,
++        output: [...turn.completedOutput.entries()].sort(([a], [b]) => a - b).map(([, item]) => item),
++        usage: turn.usage ?? null,
++        error: null,
++      },
++    }))
++    this.finishTurn('cancel')
++  }
++
+   private prepareUpstreamEvent(
+     event: ResponsesWebSocketCreateEvent,
+     effectiveModel: string,
+@@ -794,6 +899,8 @@ export class ResponsesWebSocketSession {
+ 
+   private installUpstreamListeners(socket: WebSocket): void {
+     socket.on('message', (data, isBinary) => {
++      if (this.upstream !== socket)
++        return
+       if (isBinary) {
+         this.sendLocalError(502, 'invalid_upstream_websocket_frame', 'Copilot Responses WebSocket returned a binary frame.')
+         this.closeBoth(1011, 'Invalid upstream WebSocket frame')
+@@ -803,6 +910,8 @@ export class ResponsesWebSocketSession {
+       this.handleUpstreamMessage(text)
+     })
+     socket.on('error', (error) => {
++      if (this.upstream !== socket)
++        return
+       consola.warn('Copilot Responses WebSocket transport error:', {
+         connectionId: this.peer.id,
+         message: error.message,
+@@ -813,6 +922,8 @@ export class ResponsesWebSocketSession {
+         this.pausedUpstream = undefined
+       if (this.closingUpstream === socket)
+         this.closingUpstream = undefined
++      if (this.upstream !== socket)
++        return
+       this.upstream = undefined
+       this.connectPromise = undefined
+       if (this.closed)
+@@ -839,7 +950,8 @@ export class ResponsesWebSocketSession {
+     if (this.closed)
+       return
+ 
+-    if (Buffer.byteLength(raw) > MAX_RESPONSES_WEBSOCKET_FRAME_BYTES) {
++    const rawBytes = Buffer.byteLength(raw)
++    if (rawBytes > MAX_RESPONSES_WEBSOCKET_FRAME_BYTES) {
+       this.sendLocalError(502, 'upstream_websocket_frame_too_large', 'Copilot Responses WebSocket returned an oversized frame.')
+       this.closeBoth(1011, 'Upstream WebSocket frame too large')
+       return
+@@ -905,16 +1017,16 @@ export class ResponsesWebSocketSession {
+         event.sequence_number,
+       )
+     }
+-    this.peer.send(downstreamRaw)
+     if (eventType && activeTurn && !activeTurn.firstEventSeen) {
+       activeTurn.firstEventSeen = true
++      this.lastModel = activeTurn.model
+       consola.debug('Copilot Responses WebSocket first event:', {
+         connectionId: this.peer.id,
+         event: eventType,
+         model: activeTurn.model,
+       })
+     }
+-    const downstreamBackpressured = this.peer.bufferedAmount > RESPONSES_WEBSOCKET_HIGH_WATERMARK_BYTES
++    this.peer.send(downstreamRaw)
+ 
+     if (eventType && TERMINAL_RESPONSE_EVENTS.has(eventType)) {
+       this.lastUpstreamEventWasTerminal = true
+@@ -930,34 +1042,14 @@ export class ResponsesWebSocketSession {
+           && activeTurn.publicResponseId !== upstreamResponseId,
+         model: this.activeTurn?.model,
+       })
+-      this.waitingForDownstreamDrain = downstreamBackpressured
+-      void this.settleActiveTurn('success').then(async () => {
+-        if (this.draining) {
+-          this.waitingForDownstreamDrain = false
+-          this.closeBoth(1001, RESPONSES_WEBSOCKET_CLOSE_REASON)
+-          return
+-        }
+-        if (downstreamBackpressured) {
+-          try {
+-            await this.peer.waitForDrain({
+-              threshold: RESPONSES_WEBSOCKET_LOW_WATERMARK_BYTES,
+-            })
+-          }
+-          catch {
+-            this.waitingForDownstreamDrain = false
+-            if (!this.closed)
+-              this.closeBoth(1013, 'Downstream WebSocket backpressure')
+-            return
+-          }
+-        }
+-        this.waitingForDownstreamDrain = false
+-        if (!this.closed)
+-          this.processQueue()
+-      })
++      this.finishTurn('success')
+       return
+     }
+ 
+-    if (downstreamBackpressured) {
++    if (activeTurn && normalizedItemEvent)
++      captureInterruptSnapshot(activeTurn, normalizedItemEvent, response, rawBytes)
++
++    if (this.peer.bufferedAmount > RESPONSES_WEBSOCKET_HIGH_WATERMARK_BYTES) {
+       const pausedSocket = this.upstream
+       if (!this.deps.canPauseUpstream) {
+         this.sendLocalError(503, 'downstream_websocket_backpressure', 'Downstream Responses WebSocket is not draining quickly enough.')
+@@ -975,7 +1067,7 @@ export class ResponsesWebSocketSession {
+             this.pausedUpstream = undefined
+         }
+       }).catch(() => {
+-        if (!this.closed)
++        if (!this.closed && this.upstream === pausedSocket)
+           this.closeBoth(1013, 'Downstream WebSocket backpressure')
+       })
+     }
+@@ -983,6 +1075,29 @@ export class ResponsesWebSocketSession {
+     this.armTurnInactivityTimeout()
+   }
+ 
++  private finishTurn(outcome: 'cancel' | 'success'): void {
++    this.finishingTurn = true
++    void this.settleActiveTurn(outcome).then(async () => {
++      if (this.closed)
++        return
++      if (this.draining) {
++        this.closeBoth(1001, RESPONSES_WEBSOCKET_CLOSE_REASON)
++        return
++      }
++      if (this.peer.bufferedAmount > RESPONSES_WEBSOCKET_HIGH_WATERMARK_BYTES) {
++        try {
++          await this.peer.waitForDrain({ threshold: RESPONSES_WEBSOCKET_LOW_WATERMARK_BYTES })
++        }
++        catch {
++          this.closeBoth(1013, 'Downstream WebSocket backpressure')
++          return
++        }
++      }
++      this.finishingTurn = false
++      this.processQueue()
++    })
++  }
++
+   private async settleActiveTurn(outcome: TurnOutcome): Promise<void> {
+     const turn = this.activeTurn
+     if (!turn)
+@@ -1003,7 +1118,7 @@ export class ResponsesWebSocketSession {
+     this.clearTurnInactivityTimer()
+     this.pendingTurnAbortController?.abort(`Responses WebSocket session ${outcome}`)
+     this.pendingTurnAbortController = undefined
+-    this.waitingForDownstreamDrain = false
++    this.finishingTurn = false
+     this.releaseSetupReservation?.()
+     if (this.activeTurn)
+       void this.settleActiveTurn(outcome)
+@@ -1072,16 +1187,12 @@ export class ResponsesWebSocketSession {
+   ): void {
+     if (this.closed)
+       return
+-    const lastSequenceNumber = this.activeTurn?.lastSequenceNumber
+-    const sequenceNumber = lastSequenceNumber === undefined
+-      ? 0
+-      : Math.min(lastSequenceNumber + 1, Number.MAX_SAFE_INTEGER)
+     this.peer.send(JSON.stringify({
+       type: 'error',
+       code,
+       message,
+       param,
+-      sequence_number: sequenceNumber,
++      sequence_number: nextSequenceNumber(this.activeTurn?.lastSequenceNumber),
+       status,
+       error_type: type,
+     }))
+@@ -1230,6 +1341,68 @@ function isRecord(value: unknown): value is Record<string, unknown> {
+   return typeof value === 'object' && value !== null && !Array.isArray(value)
+ }
+ 
++function parseInterruptEvent(raw: string): Record<string, unknown> | undefined {
++  // The FIFO retains create frames as text. Look for the literal type or JSON escapes before decoding.
++  if (!raw.includes('response.interrupt') && !raw.includes('\\u'))
++    return undefined
++  try {
++    const event: unknown = JSON.parse(raw)
++    if (isRecord(event) && event.type === 'response.interrupt')
++      return event
++  }
++  catch {
++    // The regular queue reports malformed JSON without interleaving a turn error.
++  }
++}
++
++function interruptId(value: unknown): string | undefined {
++  if (typeof value === 'string' && value.length <= INTERRUPT_ID_LENGTH_LIMIT && value.trim())
++    return value
++}
++
++function captureInterruptSnapshot(
++  turn: ActiveTurn,
++  event: Record<string, unknown>,
++  response: Record<string, unknown> | undefined,
++  rawBytes: number,
++): void {
++  if (typeof response?.created_at === 'number')
++    turn.createdAt ??= response.created_at
++
++  const usage = response?.usage ?? event.usage
++  if (isRecord(usage) && isResponsesUsage(usage))
++    turn.usage = usage
++
++  const { item } = event
++  if (event.type !== 'response.output_item.done' || !isRecord(item))
++    return
++  if (item.status !== undefined && item.status !== 'completed')
++    return
++  const index = typeof event.output_index === 'number' ? event.output_index : turn.completedOutput.size
++  if (turn.completedOutput.has(index) || turn.completedOutputBytes + rawBytes > INTERRUPTED_OUTPUT_BYTES_LIMIT)
++    return
++  turn.completedOutput.set(index, item)
++  turn.completedOutputBytes += rawBytes
++}
++
++function isResponsesUsage(usage: Record<string, unknown>): boolean {
++  // Codex's terminal parser requires all three token counts when usage is supplied.
++  return ['input_tokens', 'output_tokens', 'total_tokens'].every(field => isTokenCount(usage[field]))
++    && (usage.input_tokens_details == null
++      || (isRecord(usage.input_tokens_details) && isTokenCount(usage.input_tokens_details.cached_tokens)))
++    && (usage.output_tokens_details == null
++      || (isRecord(usage.output_tokens_details) && isTokenCount(usage.output_tokens_details.reasoning_tokens)))
++    && Buffer.byteLength(JSON.stringify(usage)) <= INTERRUPTED_USAGE_BYTES_LIMIT
++}
++
++function isTokenCount(value: unknown): boolean {
++  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
++}
++
++function nextSequenceNumber(last?: number): number {
++  return Math.min((last ?? -1) + 1, Number.MAX_SAFE_INTEGER)
++}
++
+ function createSessionAbortError(message: string): Error {
+   const error = new Error(message)
+   error.name = 'AbortError'
+diff --git a/tests/responses-websocket.test.ts b/tests/responses-websocket.test.ts
+index 30a343300f7d57ca2176651baaf97dd9526e9760..b0060c7fe2bf6f6243fb451029ca16a5bd985497 100644
+--- a/tests/responses-websocket.test.ts
++++ b/tests/responses-websocket.test.ts
+@@ -1384,6 +1384,189 @@ describe('ResponsesWebSocketSession', () => {
+   })
+ })
+ 
++describe('Responses WebSocket interruption', () => {
++  test('cancels the active turn with a full queue and starts a new chain with full context', async () => {
++    const replacement = new FakeUpstreamWebSocket()
++    const replacementRelease = mock(async () => {})
++    const enforceRateLimit = mock(async () => {})
++    const harness = createHarness({ maxQueuedTurns: 2, enforceRateLimit })
++    harness.connect.mockImplementationOnce(async () => ({
++      releaseInitialTurn: harness.initialTurnRelease,
++      socket: harness.upstream,
++    }))
++    harness.connect.mockImplementationOnce(async () => ({
++      releaseInitialTurn: replacementRelease,
++      socket: replacement,
++    }))
++
++    harness.session.receive(textMessage({ type: 'response.create', model: 'gpt-ws', input: 'first' }))
++    await waitFor(() => harness.upstream.sent.length === 1)
++    harness.upstream.emitEvent({ type: 'response.completed', response: { id: 'resp_first' } })
++    harness.session.receive(textMessage({ type: 'response.create', previous_response_id: 'resp_first', input: 'second' }))
++    await waitFor(() => harness.upstream.sent.length === 2)
++    expect(parseFrame(harness.upstream.sent[1]!)).toMatchObject({ previous_response_id: 'resp_first' })
++
++    const usage = { input_tokens: 8, output_tokens: 3, total_tokens: 11, input_tokens_details: { cached_tokens: 2 } }
++    const completed = { type: 'message', id: 'msg_done', role: 'assistant', status: 'completed', content: [] }
++    harness.upstream.emitEvent({
++      type: 'response.created',
++      sequence_number: 0,
++      response: { id: 'resp_active', created_at: 1_750_000_000 },
++    })
++    harness.upstream.emitEvent({ type: 'response.in_progress', response: { id: 'resp_active', usage }, sequence_number: 1 })
++    harness.upstream.emitEvent({ type: 'response.output_item.done', item: completed, output_index: 0, sequence_number: 2 })
++    harness.upstream.emitEvent({
++      type: 'response.output_item.added',
++      item: { type: 'message', id: 'msg_partial', status: 'in_progress' },
++      output_index: 1,
++      sequence_number: 3,
++    })
++
++    const fullInput = ['first', 'second', 'steered'].map(text => ({ type: 'message', role: 'user', content: text }))
++    harness.session.receive(textMessage({ type: 'response.create', previous_response_id: 'resp_active', input: 'steered', stream_id: 's3' }))
++    harness.session.receive(textMessage({ type: 'response.create', input: fullInput }))
++    const interrupt = { type: 'response.interrupt', response_id: 'resp_active', mode: 'discard_partial_items' }
++    harness.session.receive(textMessage(interrupt))
++    expect(harness.upstream.terminateCalls).toBe(1)
++    expect(harness.peer.sent.slice(-2).map(parseFrame)).toEqual([
++      { type: 'response.interrupt.accepted', response_id: 'resp_active', sequence_number: 4 },
++      {
++        type: 'response.incomplete',
++        sequence_number: 5,
++        response: {
++          id: 'resp_active',
++          object: 'response',
++          created_at: 1_750_000_000,
++          model: 'gpt-ws',
++          status: 'incomplete',
++          incomplete_details: { reason: 'interrupted' },
++          previous_response_id: 'resp_first',
++          output: [completed],
++          usage,
++          error: null,
++        },
++      },
++    ])
++    harness.session.receive(textMessage(interrupt))
++    expect(parseFrame(harness.peer.sent.at(-1)!)).toMatchObject({ type: 'response.interrupt.accepted', response_id: 'resp_active' })
++
++    await waitFor(() => replacement.sent.length === 1)
++    expect(harness.peer.sent.map(parseFrame)).toContainEqual({
++      type: 'error',
++      status: 400,
++      stream_id: 's3',
++      error: {
++        type: 'invalid_request_error',
++        code: 'previous_response_not_found',
++        message: expect.any(String),
++        param: 'previous_response_id',
++      },
++    })
++    expect(parseFrame(replacement.sent[0]!)).toMatchObject({ type: 'response.create', model: 'gpt-ws', input: fullInput })
++    expect(parseFrame(replacement.sent[0]!)).not.toHaveProperty('previous_response_id')
++    expect(harness.upstream.sent).toHaveLength(2)
++    expect(harness.connect).toHaveBeenCalledTimes(2)
++    expect(harness.connect.mock.calls[1]![0].account).toBe(harness.connect.mock.calls[0]![0].account)
++    expect(enforceRateLimit).toHaveBeenCalledTimes(3)
++    expect(harness.initialTurnRelease).toHaveBeenCalledTimes(1)
++    expect(harness.permit.cancel).toHaveBeenCalledTimes(1)
++    expect(harness.permit.fail).not.toHaveBeenCalled()
++    expect(harness.permit.succeed).not.toHaveBeenCalled()
++
++    const framesBeforeLateEvents = harness.peer.sent.length
++    harness.upstream.emitEvent({ type: 'response.output_text.delta', delta: 'late' })
++    harness.upstream.emitEvent({ type: 'response.completed', response: { id: 'resp_active', usage } })
++    harness.upstream.emit('error', new Error('cancelled upstream'))
++    harness.upstream.emit('close', 1006, Buffer.alloc(0))
++    expect(harness.peer.sent).toHaveLength(framesBeforeLateEvents)
++    expect(harness.peer.closeCalls).toEqual([])
++
++    replacement.emitEvent({ type: 'response.completed', response: { id: 'resp_rebuilt' } })
++    harness.session.receive(textMessage({ type: 'response.create', previous_response_id: 'resp_rebuilt', input: 'next delta' }))
++    await waitFor(() => replacement.sent.length === 2)
++    expect(parseFrame(replacement.sent[1]!)).toMatchObject({ previous_response_id: 'resp_rebuilt', input: 'next delta' })
++    expect(replacementRelease).toHaveBeenCalledTimes(1)
++    expect(harness.peer.sent.filter(frame => frame.includes('"total_tokens":11') && frame.includes('"response.incomplete"'))).toHaveLength(1)
++  })
++
++  test('rejects invalid controls and acknowledges a raced terminal without cancelling the next response', async () => {
++    const harness = createHarness()
++    const create = textMessage({ type: 'response.create', model: 'gpt-ws', input: 'hello' })
++    const interrupt = { type: 'response.interrupt', response_id: 'resp_first', mode: 'discard_partial_items' }
++    harness.session.receive(create)
++    await waitFor(() => harness.upstream.sent.length === 1)
++    harness.upstream.emitEvent({ type: 'response.created', response: { id: 'resp_first' } })
++
++    harness.session.receive(textMessage({ ...interrupt, response_id: 'wrong', event_id: 'evt_wrong' }))
++    expect(parseFrame(harness.peer.sent.at(-1)!)).toMatchObject({
++      type: 'response.interrupt.failed',
++      response_id: 'wrong',
++      event_id: 'evt_wrong',
++      error: { code: 'response_not_active' },
++    })
++    harness.session.receive(textMessage({ ...interrupt, mode: 'unknown' }))
++    expect(parseFrame(harness.peer.sent.at(-1)!)).toMatchObject({
++      type: 'response.interrupt.failed',
++      response_id: 'resp_first',
++      error: { param: 'mode' },
++    })
++    harness.session.receive(textMessage({ ...interrupt, response_id: 1 }))
++    expect(parseFrame(harness.peer.sent.at(-1)!)).toMatchObject({ type: 'response.interrupt.failed', error: { param: 'response_id' } })
++    expect(harness.initialTurnRelease).not.toHaveBeenCalled()
++    harness.upstream.emitEvent({ type: 'response.completed', response: { id: 'resp_first' } })
++    harness.session.receive(create)
++    await waitFor(() => harness.upstream.sent.length === 2)
++    harness.upstream.emitEvent({ type: 'response.created', response: { id: 'resp_second' } })
++    harness.session.receive(textMessage(interrupt))
++    harness.session.receive(textMessage(interrupt))
++    expect(harness.peer.sent.slice(-2).map(parseFrame)).toEqual([
++      { type: 'response.interrupt.accepted', response_id: 'resp_first' },
++      { type: 'response.interrupt.accepted', response_id: 'resp_first' },
++    ])
++    harness.upstream.emitEvent({ type: 'response.completed', response: { id: 'resp_second' } })
++    expect(harness.peer.sent.filter(frame => frame.includes('"response.completed"'))).toHaveLength(2)
++    expect(harness.upstream.terminateCalls).toBe(0)
++    expect(harness.initialTurnRelease).toHaveBeenCalledTimes(1)
++    expect(harness.permit.succeed).toHaveBeenCalledTimes(1)
++    expect(harness.permit.cancel).not.toHaveBeenCalled()
++  })
++
++  test.each([true, false])('releases the initial lease once when interrupt precedes disconnect: %s', async (interruptFirst) => {
++    const harness = createHarness()
++    let sendCallback: ((error?: Error) => void) | undefined
++    harness.upstream.send = (data, callback) => {
++      harness.upstream.sent.push(data)
++      sendCallback = callback
++    }
++    harness.session.receive(textMessage({ type: 'response.create', model: 'gpt-ws', input: 'hello' }))
++    await waitFor(() => sendCallback !== undefined)
++    harness.upstream.emitEvent({ type: 'response.created', response: { id: 'resp_active', usage: { output_tokens: 3 } } })
++    const interrupt = textMessage(String.raw`{"type":"response.\u0069nterrupt","response_id":"resp_active","mode":"discard_partial_items"}`)
++    if (interruptFirst)
++      harness.session.receive(interrupt)
++    harness.session.forceClose()
++    if (!interruptFirst)
++      harness.session.receive(interrupt)
++    sendCallback!(new Error('send callback raced transport close'))
++    harness.upstream.emit('close', 1006, Buffer.alloc(0))
++    await flushAsyncWork()
++
++    expect(harness.peer.sent.slice(1).map(parseFrame)).toEqual(interruptFirst
++      ? [
++          { type: 'response.interrupt.accepted', response_id: 'resp_active', sequence_number: 0 },
++          expect.objectContaining({
++            type: 'response.incomplete',
++            response: expect.objectContaining({ id: 'resp_active', output: [], usage: null }),
++          }),
++        ]
++      : [])
++    expect(harness.upstream.terminateCalls).toBe(1)
++    expect(harness.peer.terminateCalls).toBe(1)
++    expect(harness.initialTurnRelease).toHaveBeenCalledTimes(1)
++    expect(harness.acquirePermit).not.toHaveBeenCalled()
++  })
++})
++
+ function createHarness(overrides: ResponsesWebSocketSessionDeps = {}): Harness {
+   const peer = new FakePeer()
+   const upstream = new FakeUpstreamWebSocket()
