@@ -1,0 +1,104 @@
+diff --git a/src/routes/responses/websocket.ts b/src/routes/responses/websocket.ts
+index ac02ca04dfcf2805785f3a292597a98a39c7e3b5..abeb46a434e994236edea1f65f8c723395d3dd4c 100644
+--- a/src/routes/responses/websocket.ts
++++ b/src/routes/responses/websocket.ts
+@@ -1201,11 +1201,19 @@ export class ResponsesWebSocketSession {
+   }
+ 
+   private sendConnectionLimitError(): void {
+-    this.sendLocalError(
+-      400,
+-      'websocket_connection_limit_reached',
+-      'Responses WebSocket connection limit reached (60 minutes). Create a new WebSocket connection to continue.',
+-    )
++    if (this.closed)
++      return
++    // Codex reads the nested error code to retry on a new connection.
++    this.peer.send(JSON.stringify({
++      type: 'error',
++      status: 400,
++      error: {
++        type: 'invalid_request_error',
++        code: 'websocket_connection_limit_reached',
++        message: 'Responses WebSocket connection limit reached (60 minutes). Create a new WebSocket connection to continue.',
++        param: null,
++      },
++    }))
+   }
+ 
+   private clearDurationTimer(): void {
+diff --git a/tests/responses-websocket.test.ts b/tests/responses-websocket.test.ts
+index e29402a9039f72fc3da5787d01f4785fe1bbd6d9..dcb5abe61aac9a24704eb1c11f3c21dba47ad14f 100644
+--- a/tests/responses-websocket.test.ts
++++ b/tests/responses-websocket.test.ts
+@@ -6,7 +6,7 @@ import type { Model, ModelsResponse } from '~/services/copilot/get-models'
+ 
+ import { Buffer } from 'node:buffer'
+ import { EventEmitter } from 'node:events'
+-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
++import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
+ 
+ import { AccountRegistry } from '~/lib/account/registry'
+ import { state } from '~/lib/state'
+@@ -189,29 +189,40 @@ describe('ResponsesWebSocketSession', () => {
+     await waitFor(() => harness.initialTurnRelease.mock.calls.length === 1)
+   })
+ 
+-  test('emits the official top-level error shape at the connection duration limit', async () => {
+-    const harness = createHarness({ maxDurationMs: 5 })
+-
+-    await waitFor(() => receivedErrorCodes(harness.peer).includes('websocket_connection_limit_reached'))
+-    const error = harness.peer.sent.map(parseFrame).find((frame): frame is Record<string, unknown> =>
+-      typeof frame === 'object'
+-      && frame !== null
+-      && (frame as { type?: unknown }).type === 'error')
+-
+-    expect(error).toEqual({
+-      type: 'error',
+-      code: 'websocket_connection_limit_reached',
+-      message: 'Responses WebSocket connection limit reached (60 minutes). Create a new WebSocket connection to continue.',
+-      param: null,
+-      sequence_number: 0,
+-      status: 400,
+-      error_type: 'invalid_request_error',
+-    })
+-    expect(harness.peer.closeCalls).toEqual([{
++  test.each([false, true])('sends the nested connection duration limit error before closing (active turn: %s)', async (activeTurn) => {
++    const harness = createHarness({ maxDurationMs: 50 })
++    const send = spyOn(harness.peer, 'send')
++    const close = spyOn(harness.peer, 'close')
++    const created = { type: 'response.created', sequence_number: 3 }
++    const closeEvent = {
+       code: 1000,
+       reason: 'WebSocket connection duration limit reached',
+-    }])
+-    expect(harness.connect).not.toHaveBeenCalled()
++    }
++
++    if (activeTurn) {
++      harness.session.receive(textMessage({ type: 'response.create', model: 'gpt-ws', input: 'hello' }))
++      await waitFor(() => harness.upstream.sent.length === 1)
++      harness.upstream.emitEvent(created)
++    }
++
++    await waitFor(() => harness.peer.closeCalls.length > 0)
++    expect(harness.peer.sent.map(parseFrame)).toEqual([
++      ...(activeTurn ? [created] : []),
++      {
++        type: 'error',
++        status: 400,
++        error: {
++          type: 'invalid_request_error',
++          code: 'websocket_connection_limit_reached',
++          message: 'Responses WebSocket connection limit reached (60 minutes). Create a new WebSocket connection to continue.',
++          param: null,
++        },
++      },
++    ])
++    expect(send.mock.invocationCallOrder.at(-1)!).toBeLessThan(close.mock.invocationCallOrder[0]!)
++    expect(harness.peer.closeCalls).toEqual([closeEvent])
++    expect(harness.upstream.closeCalls).toEqual(activeTurn ? [closeEvent] : [])
++    expect(harness.connect).toHaveBeenCalledTimes(activeTurn ? 1 : 0)
+   })
+ 
+   test('serializes two turns and preserves an unknown or persisted previous_response_id', async () => {

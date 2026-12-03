@@ -1,0 +1,5 @@
+# Responses WebSocket connection expiry
+
+At the 60-minute connection limit, the proxy sends an event with `type: "error"`, `status: 400`, and `error.code: "websocket_connection_limit_reached"` so Codex can retry on a new connection. The nested error retains `param: null` for an error with no offending parameter. The proxy then closes both connected sockets with code `1000`. [OpenAI WebSocket mode](https://developers.openai.com/api/docs/guides/websocket-mode#errors-to-handle) · [Codex retry classification](https://github.com/openai/codex/blob/ec746e0366ab26dae37f3a24d46fc081238e4c05/codex-rs/codex-api/src/endpoint/responses_websocket.rs#L987-L1058)
+
+This group follows `response-interrupt` and reuses its WebSocket suite. The [test contract](tests.json) checks the exact expiry frame and normal close on idle and active connections with a shortened timer. Before release, run the [paired real Codex HTTP/SSE and WSS gate](https://github.com/Jer-y/copilot-proxy/blob/ade882100ffc0be41084399cc8ff5f6b36a6dba6/docs/copilot-capability-validation.md#real-codex-cli).
