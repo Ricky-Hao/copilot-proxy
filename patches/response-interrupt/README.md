@@ -1,6 +1,6 @@
 # Codex Responses WebSocket interruption
 
-The proxy handles `response.interrupt` with `mode: "discard_partial_items"` for the current public response ID. It terminates that Copilot socket, acknowledges the client, and emits a single `response.incomplete` with `incomplete_details.reason: "interrupted"`. The downstream socket can accept further turns. Copilot sees only `response.create` requests.
+The proxy handles `response.interrupt` with `mode: "discard_partial_items"` for the current public response ID. It matches the opaque ID exactly as sent to the client on that connection, within the WebSocket frame limit. It terminates that Copilot socket, acknowledges the client, and emits a single `response.incomplete` with `incomplete_details.reason: "interrupted"`. The downstream socket can accept further turns. Copilot sees only `response.create` requests.
 
 The interrupted terminal includes completed output items observed by the proxy, with up to 1 MiB of retained output for this snapshot. Completed items already travel to the client as `response.output_item.done`. Partial items are discarded from the terminal. Usage is included when the upstream supplied usable counts. Otherwise `usage` is `null`. Wrong IDs and invalid modes receive a `400` WebSocket error with `error.code: "response_not_active"` and the offending parameter. The relay can use this code or the echoed `event_id` to clear a pending control while the turn continues. A control for the most recent terminal receives an acknowledgment without a second terminal.
 

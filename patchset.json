@@ -4,7 +4,7 @@
     "tag": "v0.11.1",
     "commit": "ade882100ffc0be41084399cc8ff5f6b36a6dba6"
   },
-  "revision": 1,
+  "revision": 2,
   "patches": [
     "disable-upstream-workflows",
     "model-catalog-test-isolation",
